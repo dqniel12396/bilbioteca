@@ -1,0 +1,164 @@
+=========================
+
+DROP SCHEMA IF EXISTS biblioteca CASCADE;
+CREATE SCHEMA biblioteca;
+SET search_path TO biblioteca;
+
+
+CREATE TYPE tipo_documento_enum AS ENUM ('CC','TI','CE','PA');
+CREATE TYPE tipo_usuario_enum AS ENUM ('estudiante','profesor','bibliotecario');
+CREATE TYPE estado_prestamo_enum AS ENUM ('activo','devuelto','retrasado','perdido');
+CREATE TYPE estado_reserva_enum AS ENUM ('activa','cancelada','satisfecha');
+CREATE TYPE estado_ejemplar_enum AS ENUM ('disponible','prestado','reservado','perdido');
+
+
+CREATE TABLE usuario (
+  id_usuario INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  nombres VARCHAR(120) NOT NULL,
+  apellidos VARCHAR(120) NOT NULL,
+  tipo_documento tipo_documento_enum NOT NULL,
+  numero_documento VARCHAR(40) NOT NULL UNIQUE,
+  correo VARCHAR(200) UNIQUE,
+  tipo_usuario tipo_usuario_enum NOT NULL
+);
+
+
+CREATE TABLE editorial (
+  id_editorial INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  nombre VARCHAR(150) NOT NULL UNIQUE -- Sugerencia: Añadir UNIQUE
+);
+
+CREATE TABLE area (
+  id_area INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  nombre VARCHAR(100) NOT NULL UNIQUE
+);
+
+CREATE TABLE autor (
+  id_autor INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  nombre VARCHAR(150) NOT NULL
+);
+
+CREATE TABLE libro (
+  id_libro INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  titulo VARCHAR(200) NOT NULL,
+  isbn VARCHAR(32),
+  anio INT,
+  id_editorial INT REFERENCES editorial(id_editorial),
+  id_area INT REFERENCES area(id_area)
+);
+
+CREATE TABLE libro_autor (
+  id_libro INT REFERENCES libro(id_libro) ON DELETE CASCADE,
+  id_autor INT REFERENCES autor(id_autor),
+  PRIMARY KEY (id_libro,id_autor)
+);
+
+
+CREATE TABLE ejemplar (
+  id_ejemplar INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id_libro INT NOT NULL REFERENCES libro(id_libro),
+  codigo_barras VARCHAR(64) UNIQUE NOT NULL,
+  ubicacion VARCHAR(120),
+  estado estado_ejemplar_enum NOT NULL DEFAULT 'disponible'
+);
+
+
+CREATE TABLE prestamo (
+  id_prestamo INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id_usuario INT NOT NULL REFERENCES usuario(id_usuario),
+  id_ejemplar INT NOT NULL REFERENCES ejemplar(id_ejemplar),
+  fecha_salida DATE NOT NULL DEFAULT CURRENT_DATE,
+  fecha_devolucion_pactada DATE NOT NULL,
+  fecha_entrega_real DATE,
+  estado estado_prestamo_enum NOT NULL DEFAULT 'activo'
+  -- SE ELIMINÓ LA RESTRICCIÓN UNIQUE INCORRECTA DE AQUÍ
+);
+
+CREATE TABLE renovacion (
+  id_renovacion INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id_prestamo INT NOT NULL REFERENCES prestamo(id_prestamo) ON DELETE CASCADE,
+  fecha_renovacion TIMESTAMP DEFAULT NOW(),
+  nueva_fecha_pactada DATE NOT NULL
+);
+
+CREATE TABLE reserva (
+  id_reserva INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id_usuario INT NOT NULL REFERENCES usuario(id_usuario),
+  id_libro INT NOT NULL REFERENCES libro(id_libro),
+  fecha_reserva TIMESTAMP DEFAULT NOW(),
+  estado estado_reserva_enum NOT NULL DEFAULT 'activa',
+  posicion INT
+);
+
+
+CREATE TABLE multa (
+  id_multa INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id_prestamo INT REFERENCES prestamo(id_prestamo),
+  id_usuario INT NOT NULL REFERENCES usuario(id_usuario),
+  monto NUMERIC(10,2) NOT NULL,
+  motivo VARCHAR(150),
+  fecha_generacion DATE DEFAULT CURRENT_DATE,
+  pagada BOOLEAN DEFAULT FALSE
+);
+
+
+-- Índice único parcial para evitar que un mismo ejemplar
+-- tenga más de un préstamo en estado 'activo' al mismo tiempo.
+-- Esta es la corrección crucial al diseño original.
+CREATE UNIQUE INDEX idx_prestamo_ejemplar_activo
+ON prestamo (id_ejemplar)
+WHERE estado = 'activo';
+
+-- Otros índices recomendados para mejorar el rendimiento
+CREATE INDEX idx_prestamo_id_usuario ON prestamo(id_usuario);
+CREATE INDEX idx_ejemplar_id_libro ON ejemplar(id_libro);
+
+
+CREATE OR REPLACE FUNCTION business_days(from_date DATE, to_date DATE)
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE d DATE; cnt INT := 0;
+BEGIN
+  IF to_date < from_date THEN RETURN 0; END IF;
+  d := from_date;
+  WHILE d <= to_date LOOP
+    IF EXTRACT(ISODOW FROM d) < 6 THEN cnt := cnt + 1; END IF;
+    d := d + INTERVAL '1 day';
+  END LOOP;
+  RETURN cnt;
+END; $$;
+
+CREATE OR REPLACE FUNCTION fn_generar_multa_tardanza()
+RETURNS trigger AS $$
+DECLARE dias INT; monto NUMERIC;
+BEGIN
+  IF NEW.fecha_entrega_real IS NOT NULL
+      AND NEW.fecha_entrega_real > NEW.fecha_devolucion_pactada THEN
+      dias := business_days(NEW.fecha_devolucion_pactada+1, NEW.fecha_entrega_real);
+      monto := dias * 1000; -- multa fija $1000/día hábil
+      -- Sugerencia: Comprobar que no exista ya una multa por tardanza para este préstamo
+      IF monto > 0 AND NOT EXISTS (
+          SELECT 1 FROM multa WHERE id_prestamo = NEW.id_prestamo AND motivo = 'tardanza'
+      ) THEN
+        INSERT INTO multa(id_prestamo,id_usuario,monto,motivo)
+        VALUES (NEW.id_prestamo,NEW.id_usuario,monto,'tardanza');
+      END IF;
+  END IF;
+  RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_multa_tardanza ON prestamo;
+CREATE TRIGGER trg_multa_tardanza
+AFTER UPDATE OF fecha_entrega_real ON prestamo
+FOR EACH ROW
+EXECUTE FUNCTION fn_generar_multa_tardanza();
+
+CREATE OR REPLACE VIEW vw_prestamos_con_estado AS
+SELECT p.*,
+        e.estado AS estado_ejemplar,
+        CASE
+          WHEN p.fecha_entrega_real IS NOT NULL THEN 'devuelto'
+          WHEN CURRENT_DATE > p.fecha_devolucion_pactada THEN 'retrasado'
+          ELSE p.estado::text
+        END AS estado_calculado
+FROM prestamo p
+JOIN ejemplar e ON e.id_ejemplar=p.id_ejemplar;
